@@ -1,0 +1,27 @@
+# Secrets & local config
+config.json
+
+# Runtime logs
+*.log
+archive_history.jsonl
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.env.*
+
+# OS / IDE
+Thumbs.db
+desktop.ini
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Windows installer artifacts (regenerated locally)
+archive_now.bat
+archive_all.bat

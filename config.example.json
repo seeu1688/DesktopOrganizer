@@ -1,0 +1,17 @@
+{
+  "desktop": "C:\\Users\\YOUR_NAME\\Desktop",
+  "target": "D:\\BaiduSyncdisk\\SyncDesktop",
+
+  "model": "dashscope/qwen3.6-flash",
+  "api_key": "YOUR_API_KEY",
+  "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+
+  "ignore_extensions": [".lnk", ".ini", ".tmp", ".db", ".url", ".crdownload", ".part", ".partial"],
+  "ignore_names": ["desktop.ini", "Thumbs.db"],
+  "wait_seconds": 5,
+  "archive_period": 1,
+  "archive_period_unit": "day",
+  "unknown_folder": "_待分类",
+  "category_blacklist": [],
+  "category_aggregate": true
+}
