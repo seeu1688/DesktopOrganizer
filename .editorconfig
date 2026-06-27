@@ -1,0 +1,26 @@
+# EditorConfig: https://editorconfig.org
+
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+max_line_length = 100
+
+[*.{md,markdown}]
+trim_trailing_whitespace = false  # markdown line-break-via-two-spaces
+
+[*.{yml,yaml,json}]
+indent_size = 2
+
+# Windows-only artifacts: keep CRLF + the platform's default encoding for cmd
+[*.{bat,cmd}]
+end_of_line = crlf
+charset = unset
+
+[*.ps1]
+end_of_line = crlf

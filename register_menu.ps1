@@ -50,14 +50,17 @@ Write-Host "[3/4] Register SendTo..." -ForegroundColor Cyan
 $SendToDir = Join-Path $env:APPDATA "Microsoft\Windows\SendTo"
 New-Item -ItemType Directory -Path $SendToDir -Force | Out-Null
 
-$RunnerBat = Join-Path $ToolDir "archive_now.bat"
-$runnerContent = "@echo off`r`nchcp 65001 >nul`r`n`"$PythonW`" `"$ScriptPath`" --archive `"%~1`"`r`n"
-[System.IO.File]::WriteAllText($RunnerBat, $runnerContent, [System.Text.Encoding]::ASCII)
-
-$RunnerAllBat = Join-Path $ToolDir "archive_all.bat"
-$runnerAllContent = "@echo off`r`nchcp 65001 >nul`r`n`"$PythonW`" `"$ScriptPath`" --archive-all`r`n"
-[System.IO.File]::WriteAllText($RunnerAllBat, $runnerAllContent, [System.Text.Encoding]::ASCII)
-
+# 清理历史残留：旧版本生成的 .bat 与 .lnk
+$LegacyBats = @(
+    (Join-Path $ToolDir "archive_now.bat"),
+    (Join-Path $ToolDir "archive_all.bat")
+)
+foreach ($b in $LegacyBats) {
+    if (Test-Path $b) {
+        Remove-Item $b -Force -ErrorAction SilentlyContinue
+        Write-Host "  cleaned legacy: $b"
+    }
+}
 Get-ChildItem $SendToDir -ErrorAction SilentlyContinue | ForEach-Object {
     if ($_.Name -match "DesktopOrganizer|归档.*SyncDesktop|SyncDesktop.*归档|整理桌面") {
         Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
@@ -67,18 +70,33 @@ Get-ChildItem $SendToDir -ErrorAction SilentlyContinue | ForEach-Object {
 $LinkPath = Join-Path $SendToDir "$MenuLabel.lnk"
 if (Test-Path $LinkPath) { Remove-Item $LinkPath -Force }
 
+# 直接以 pythonw 为 Target，SendTo 会把所选文件路径作为额外参数追加到末尾。
+# 这样消除了 .bat 中间层：(1) 不再有 cmd 窗口闪烁；(2) 路径含 CJK 也不会被 ASCII 编码破坏。
 $Wsh = New-Object -ComObject WScript.Shell
 $Sc = $Wsh.CreateShortcut($LinkPath)
-$Sc.TargetPath = $RunnerBat
+$Sc.TargetPath = $PythonW
+$Sc.Arguments  = "`"$ScriptPath`" --archive"
 $Sc.WorkingDirectory = $ToolDir
 $Sc.IconLocation = "$PythonW,0"
+$Sc.Description = "$MenuLabel"
 $Sc.Save()
-Write-Host "  OK SendTo -> $MenuLabel.lnk"
+Write-Host "  OK SendTo -> $MenuLabel.lnk (pythonw direct, no .bat)"
 
 Write-Host "[4/4] Refresh Explorer..." -ForegroundColor Cyan
-Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 2
-Start-Process explorer
+# Use SHChangeNotify(SHCNE_ASSOCCHANGED) to refresh shell namespace without killing user windows.
+try {
+    $sig = @'
+[DllImport("shell32.dll", CharSet = CharSet.Auto)]
+public static extern void SHChangeNotify(int wEventId, int uFlags, IntPtr dwItem1, IntPtr dwItem2);
+'@
+    Add-Type -MemberDefinition $sig -Namespace WinAPI -Name Shell -ErrorAction Stop
+    # SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0x0000
+    [WinAPI.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    Write-Host "  OK shell notified" -ForegroundColor Green
+} catch {
+    Write-Warning "  [WARN] SHChangeNotify failed: $($_.Exception.Message)"
+    Write-Warning "  Right-click menu will apply after next Explorer restart or sign-out."
+}
 
 Write-Host "[OK] Single file: $MenuLabel" -ForegroundColor Green
 Write-Host "[OK] Batch desktop: $MenuLabelAll" -ForegroundColor Green

@@ -14,6 +14,7 @@ from pathlib import Path
 from organizer import (
     CONFIG_PATH,
     TOOL_DIR,
+    _canonicalize_category,
     _category_parts,
     _entities_similar,
     _folder_file_count,
@@ -21,6 +22,7 @@ from organizer import (
     _normalize_entity,
     _pick_best_category,
     _prefixes_mergeable,
+    _sanitize,
     load_config,
     log,
 )
@@ -41,10 +43,12 @@ def _union_find_groups(categories: list[str]) -> list[list[str]]:
         if ri != rj:
             parent[rj] = ri
 
+    # canonicalize 后再做相似比较，让 "项目-DocMind v2.0" 与 "项目-DocMind" 也能合
+    canon = [_canonicalize_category(name) for name in categories]
     for i in range(n):
         for j in range(i + 1, n):
-            pi, si = _category_parts(categories[i])
-            pj, sj = _category_parts(categories[j])
+            pi, si = _category_parts(canon[i])
+            pj, sj = _category_parts(canon[j])
             if not _prefixes_mergeable(pi, pj):
                 continue
             if _entities_similar(_normalize_entity(si), _normalize_entity(sj)):
@@ -71,6 +75,15 @@ def _unique_dest_path(dest_dir: Path, filename: str) -> Path:
         n += 1
 
 
+def _safe_source_tag(name: str) -> str:
+    """合并冲突时用源目录名做去重后缀，比 _1/_2 保留更多语义。"""
+    # 去掉前缀部分，保留实体；并清掉非法字符
+    _, suffix = _category_parts(name)
+    tag = (suffix or name).strip()
+    tag = _sanitize(tag).replace(" ", "_")
+    return tag or "src"
+
+
 def merge_group(
     target_root: Path,
     group: list[str],
@@ -78,7 +91,10 @@ def merge_group(
     *,
     dry_run: bool,
 ) -> tuple[int, int]:
-    """将 group 中除 keep 外的目录文件移入 keep。返回 (移动文件数, 删除目录数)。"""
+    """将 group 中除 keep 外的目录文件移入 keep。
+    保留源目录的子层级；冲突文件用源类目名做去重后缀。
+    返回 (移动文件数, 删除目录数)。
+    """
     moved = 0
     removed = 0
     keep_dir = target_root / keep
@@ -90,7 +106,7 @@ def merge_group(
         if not src_dir.is_dir():
             continue
 
-        files = [p for p in src_dir.rglob("*") if p.is_file()]
+        files = sorted(p for p in src_dir.rglob("*") if p.is_file())
         if dry_run:
             log.info(f"[dry-run] 合并 | {name} -> {keep} | files={len(files)}")
             moved += len(files)
@@ -99,16 +115,38 @@ def merge_group(
 
         if files:
             keep_dir.mkdir(parents=True, exist_ok=True)
-        for src in files:
-            dest = _unique_dest_path(keep_dir, src.name)
-            shutil.move(str(src), str(dest))
-            moved += 1
-            log.info(f"已移动 | {src.name} | {name} -> {keep}")
 
+        src_tag = _safe_source_tag(name)
+        for src in files:
+            try:
+                rel = src.relative_to(src_dir)
+            except ValueError:
+                rel = Path(src.name)
+            dest_path = keep_dir / rel
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            if dest_path.exists():
+                # 冲突时附加源类目作为去重后缀: name__from_<src>.ext
+                tagged = f"{rel.stem}__from_{src_tag}{rel.suffix}"
+                dest_path = _unique_dest_path(dest_path.parent, tagged)
+            try:
+                shutil.move(str(src), str(dest_path))
+                moved += 1
+                log.info(f"已移动 | {rel} | {name} -> {keep}")
+            except OSError as e:
+                log.error(f"移动失败 | {src} -> {dest_path} | {e}")
+                # 不抛出，继续处理后续文件，避免半完成状态
+
+        # 清理源目录（包含可能残留的空子目录）；如果还有未移动的文件，不强删
         try:
-            shutil.rmtree(src_dir)
-            removed += 1
-            log.info(f"已删除空目录 | {name}")
+            remaining = [p for p in src_dir.rglob("*") if p.is_file()]
+            if remaining:
+                log.warning(
+                    f"源目录保留 | {name} | 仍有 {len(remaining)} 个文件未能移动"
+                )
+            else:
+                shutil.rmtree(src_dir)
+                removed += 1
+                log.info(f"已删除空目录 | {name}")
         except OSError as e:
             log.warning(f"删除目录失败 | {name} | {e}")
 

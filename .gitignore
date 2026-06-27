@@ -13,6 +13,18 @@ __pycache__/
 venv/
 .env
 .env.*
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Single-instance lock (created when --archive-all is running)
+.archive_all.lock
+
+# Rotated log backups
+organizer.log.*
+
+# Windows reserved device name that gets created by `command >nul` typos
+nul
 
 # OS / IDE
 Thumbs.db

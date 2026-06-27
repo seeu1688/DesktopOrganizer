@@ -15,6 +15,8 @@ import difflib
 import logging
 import subprocess
 import argparse
+import threading
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from datetime import datetime
 from watchdog.observers import Observer
@@ -26,11 +28,11 @@ CONFIG_PATH = TOOL_DIR / "config.json"
 EXAMPLE_CONFIG_PATH = TOOL_DIR / "config.example.json"
 LOG_PATH = TOOL_DIR / "organizer.log"
 ARCHIVE_HISTORY_PATH = TOOL_DIR / "archive_history.jsonl"
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 DEFAULT_CONFIG = {
     "desktop": str(Path.home() / "Desktop"),
-    "target": r"D:\BaiduSyncdisk\SyncDesktop",
+    "target": "",            # 必填：归档根目录
     "api_key": "",
     "api_base": "",          # Ollama 或自托管时填写，如 http://localhost:11434
     "model": "dashscope/qwen3.6-flash",
@@ -45,15 +47,41 @@ DEFAULT_CONFIG = {
 }
 
 _LOG_FMT = "%(asctime)s [%(levelname)s] %(message)s"
+_LOG_MAX_BYTES = 5 * 1024 * 1024
+_LOG_BACKUPS = 3
+
+# 默认非 rotating：CLI 一次性命令（--archive / --archive-all）与 daemon 可能并发，
+# RotatingFileHandler 在 Windows 上多进程 rename 会失败。daemon 会主动升级为 rotating。
 logging.basicConfig(
     level=logging.INFO,
     format=_LOG_FMT,
     handlers=[
-        logging.FileHandler(LOG_PATH, encoding="utf-8"),
+        logging.FileHandler(LOG_PATH, mode="a", encoding="utf-8"),
         logging.StreamHandler(),
     ],
 )
 log = logging.getLogger(__name__)
+
+
+def _enable_rotating_log():
+    """daemon 启动后调用：换用 RotatingFileHandler，避免日志无限增长。"""
+    root = logging.getLogger()
+    rotating = RotatingFileHandler(
+        LOG_PATH,
+        maxBytes=_LOG_MAX_BYTES,
+        backupCount=_LOG_BACKUPS,
+        encoding="utf-8",
+    )
+    rotating.setFormatter(logging.Formatter(_LOG_FMT))
+    # 移除既有 FileHandler，避免双写
+    for h in list(root.handlers):
+        if isinstance(h, logging.FileHandler) and not isinstance(h, RotatingFileHandler):
+            root.removeHandler(h)
+            try:
+                h.close()
+            except Exception:
+                pass
+    root.addHandler(rotating)
 for _noisy in ("LiteLLM", "httpx", "httpcore", "urllib3"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
@@ -392,38 +420,64 @@ def _category_parts(category: str) -> tuple[str, str]:
     return category.strip(), ""
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _is_cjk(s: str) -> bool:
+    return bool(_CJK_RE.search(s))
+
+
 def _entities_similar(a: str, b: str) -> bool:
+    """
+    \u5224\u65ad\u4e24\u4e2a\u5f52\u4e00\u5316\u540e\u7684\u5b9e\u4f53\u540d\u662f\u5426\u6307\u5411\u540c\u4e00\u9879\u76ee/\u4e3b\u9898\u3002
+    \u8bbe\u8ba1\u76ee\u6807\uff1a\u504f\u53ec\u56de\u4f46\u907f\u514d\u77ed\u8bcd\u8bef\u5408\uff08AI/OpenAI\u3001CRM/eCRM\u3001\u5408\u540c/\u5408\u540c\u6a21\u677f \u4e2d\u53ea\u5141\u8bb8"\u77ed\u8bcd\u5728\u957f\u8bcd\u5f00\u5934"\u7684\u7cbe\u70bc\uff09\u3002
+    """
     if not a and not b:
         return True
     if not a or not b:
         return False
     if a == b:
         return True
-    if a in b or b in a:
-        return True
 
-    en_a = set(re.findall(r"[a-z0-9]{3,}", a))
-    en_b = set(re.findall(r"[a-z0-9]{3,}", b))
+    # 1) \u524d\u7f00\u5305\u542b\uff1a\u77ed\u4e32\u5b8c\u6574\u51fa\u73b0\u5728\u957f\u4e32\u5f00\u5934 \u2192 \u89c6\u4e3a\u540c\u4e3b\u9898\u7684\u7cbe\u70bc/\u8865\u5145
+    #    \uff08\u4e2d\u95f4\u51fa\u73b0\u4e0d\u7b97\uff0c\u907f\u514d ai\u2282openai \u8fd9\u7c7b\u8bef\u5408\uff09
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if long_.startswith(short):
+        if _is_cjk(short):
+            if len(short) >= 2:
+                return True
+        else:
+            if len(short) >= 3:
+                return True
+
+    # 2) \u82f1\u6587/\u6570\u5b57 token \u91cd\u53e0\uff08\u6700\u5c11 4 \u5b57\u7b26\uff0c\u8fc7\u6ee4 ai/api/db \u7b49\u901a\u7528\u7f29\u5199\uff09
+    en_a = set(re.findall(r"[a-z0-9]{4,}", a))
+    en_b = set(re.findall(r"[a-z0-9]{4,}", b))
     if en_a & en_b:
         return True
+    # \u957f token \u5728\u53e6\u4e00\u4e32\u4e2d\u51fa\u73b0\u4e5f\u7b97\u540c\u4e3b\u9898
     for tok in en_a:
-        if len(tok) >= 5 and tok in b:
+        if len(tok) >= 6 and tok in b:
             return True
     for tok in en_b:
-        if len(tok) >= 5 and tok in a:
+        if len(tok) >= 6 and tok in a:
             return True
 
+    # 3) \u4e2d\u6587 token\uff1a>=3 \u5b57\u4ea4\u96c6 / \u957f\u4e32\u5305\u542b
     cn_a = set(re.findall(r"[\u4e00-\u9fff]{2,}", a))
     cn_b = set(re.findall(r"[\u4e00-\u9fff]{2,}", b))
     if cn_a & cn_b:
         return True
     for ca in cn_a:
         for cb in cn_b:
-            if ca in cb or cb in ca:
+            if len(ca) >= 3 and ca in cb:
+                return True
+            if len(cb) >= 3 and cb in ca:
                 return True
 
+    # 4) \u7eaf\u4e2d\u6587\u77ed\u4e32\uff08\u65e0\u82f1\u6587 token\uff09\u8d70\u76f8\u4f3c\u5ea6\u515c\u5e95
     if not en_a and not en_b:
-        return difflib.SequenceMatcher(None, a, b).ratio() >= 0.72
+        return difflib.SequenceMatcher(None, a, b).ratio() >= 0.78
     return False
 
 
@@ -440,11 +494,27 @@ def _prefixes_mergeable(ai: str, ex: str) -> bool:
     return False
 
 
+
+_VERSION_RE = re.compile(r"[\s_\-]*v\d+(?:\.\d+)*\s*$", re.I)
+_FINAL_RE = re.compile(r"[\s_\-]*(?:final|终稿|定稿|草稿|draft|copy|副本)\s*$", re.I)
+# 年/季度/月份等时间噪声（不带 ，因为 "2026Q2" 中数字与字母都属 \w）
+_DATE_NOISE_RE = re.compile(r"(?:20\d{2}年?|Q[1-4]|[一二三四]季度|\d{1,2}月)", re.I)
+
+
 def _canonicalize_category(category: str) -> str:
+    """剥离括号注释/版本号/草稿/年份季度等噪声，使近似目录名归一化。"""
     prefix, suffix = _category_parts(category)
     if not suffix:
         return _sanitize(prefix)
+    # 1) 剥括号内容: "智文引擎(DocMind)" -> "智文引擎"
     suffix = re.sub(r"[（(][^）)]*[）)]", "", suffix).strip()
+    # 2) 反复剥版本号 / 草稿 / final / 副本（末尾），处理 "v2 草稿" 这类叠加
+    prev = None
+    while prev != suffix:
+        prev = suffix
+        suffix = _VERSION_RE.sub("", suffix).strip()
+        suffix = _FINAL_RE.sub("", suffix).strip()
+
     if prefix in {"需求", "项目", "方案", "会议", "设计"}:
         suffix = re.sub(
             r"(启动配置|配置文件|说明文档|文档|材料|资料|方案|报告|总结)$",
@@ -452,11 +522,13 @@ def _canonicalize_category(category: str) -> str:
             suffix,
         ).strip("-_ ")
     if prefix == "汇报":
-        en = re.search(r"[A-Za-z0-9]{2,}", suffix)
+        # 先剥年份/季度/月份噪声，再提取主题
+        suffix = _DATE_NOISE_RE.sub("", suffix).strip("-_ ")
+        en = re.search(r"[A-Za-z][A-Za-z0-9]+", suffix)
         if en:
             suffix = en.group(0)
         else:
-            cn = re.search(r"[\u4e00-\u9fff]{2,}", suffix)
+            cn = re.search(r"[一-鿿]{2,}", suffix)
             suffix = cn.group(0) if cn else suffix
     return _sanitize(f"{prefix}-{suffix}" if suffix else prefix)
 
@@ -481,7 +553,9 @@ def _pick_best_category(candidates: list[str], target_root: Path) -> str:
     def rank(name: str):
         prefix, _ = _category_parts(name)
         prefix_rank = 0 if prefix == "项目" else (1 if prefix in _AGGREGATE_PREFIXES else 2)
-        return (prefix_rank, -_folder_file_count(target_root, name), len(name))
+        # 偏好已是规范名的目录（"项目-X" 优于 "项目-X方案"/"项目-X v2"）
+        canon_rank = 0 if name == _canonicalize_category(name) else 1
+        return (prefix_rank, canon_rank, -_folder_file_count(target_root, name), len(name))
 
     return min(candidates, key=rank)
 
@@ -518,7 +592,8 @@ def resolve_category(category: str, target_root: Path, config: dict) -> str:
 
 
 _GENERIC_STEM = re.compile(
-    r"^(IMG[_-]?\d+|DSC\d+|P\d{7,}|微信图片|屏幕截图|Screenshot|"
+    r"^(IMG[_\-]?\d+|DSC\d+|P\d{7,}|"
+    r"微信图片[_\-\d]*|屏幕截图[_\-\d\s]*|Screenshot[_\-\d\s]*|"
     r"未命名|新建\s*(文本文档|文档)?|Document\d*|temp|tmp|\d+)$",
     re.I,
 )
@@ -577,6 +652,7 @@ def classify(filepath: Path, config: dict) -> tuple[str, str, str]:
         media_map = {
             ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
             ".gif": "image/gif", ".bmp": "image/bmp", ".webp": "image/webp",
+            ".tiff": "image/tiff",
         }
         media_type = media_map.get(ext, "image/png")
         raw_bytes = filepath.read_bytes()
@@ -606,7 +682,7 @@ def classify(filepath: Path, config: dict) -> tuple[str, str, str]:
         kwargs: dict = {
             "model": config["model"],
             "messages": messages,
-            "max_tokens": 300,
+            "max_tokens": 600,
         }
         if config.get("api_key"):
             kwargs["api_key"] = config["api_key"]
@@ -618,17 +694,13 @@ def classify(filepath: Path, config: dict) -> tuple[str, str, str]:
             f"api_key={_mask_key(config.get('api_key', ''))}"
         )
         t0 = time.time()
-        resp = litellm.completion(**kwargs)
+        resp = _completion_with_retry(kwargs)
         elapsed = time.time() - t0
 
         raw = resp.choices[0].message.content.strip()
         log.info(f"AI 响应 | elapsed={elapsed:.1f}s | raw={raw!r}")
 
-        parsed = raw
-        if "```" in parsed:
-            parsed = parsed.split("```")[1].removeprefix("json").strip()
-
-        result = json.loads(parsed)
+        result = _parse_classification_json(raw)
         category = _sanitize(result.get("category") or config["unknown_folder"])
         category = resolve_category(category, target_root, config)
         filename = _sanitize(result.get("filename") or f"{today}_{filepath.stem}")
@@ -644,6 +716,56 @@ def classify(filepath: Path, config: dict) -> tuple[str, str, str]:
         log.exception(f"分类失败 | file={filepath.name} | path={filepath} | fallback={fallback}")
         fb_cat, fb_name = fallback
         return fb_cat, _with_original_name(fb_name, filepath.stem), "分类失败，使用兜底"
+
+
+def _completion_with_retry(kwargs: dict, *, max_retries: int = 3):
+    """litellm.completion 带指数退避重试，覆盖瞬时网络/限流错误。"""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            return litellm.completion(**kwargs)
+        except Exception as e:
+            last_exc = e
+            if attempt == max_retries - 1:
+                break
+            wait = 2 ** attempt   # 1s, 2s, 4s
+            log.warning(
+                f"AI 请求失败，{wait}s 后重试 | 第{attempt + 1}/{max_retries}次 | {type(e).__name__}: {e}"
+            )
+            time.sleep(wait)
+    assert last_exc is not None
+    raise last_exc
+
+
+_JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}")
+
+
+def _parse_classification_json(raw: str) -> dict:
+    """容忍模型输出含代码块/前后说明文字时的 JSON 提取。"""
+    candidates: list[str] = []
+    # 1) 代码块
+    if "```" in raw:
+        try:
+            block = raw.split("```")[1]
+            block = block.removeprefix("json").removeprefix("JSON").strip()
+            candidates.append(block)
+        except IndexError:
+            pass
+    # 2) 原始字符串
+    candidates.append(raw)
+    # 3) 最大 {...} 块
+    m = _JSON_OBJECT_RE.search(raw)
+    if m:
+        candidates.append(m.group(0))
+
+    last_err: Exception | None = None
+    for c in candidates:
+        try:
+            return json.loads(c)
+        except json.JSONDecodeError as e:
+            last_err = e
+            continue
+    raise last_err if last_err else ValueError("empty response")
 
 
 # ── 文件移动 / 归档记录 ───────────────────────────────────
@@ -977,6 +1099,8 @@ class DesktopHandler(FileSystemEventHandler):
         self._archive_secs = _archive_seconds(config)
         self._writing: dict[str, float] = {}    # path → 写入完成时刻
         self._archiving: dict[str, float] = {}  # path → 归档期结束、开始处理时刻
+        # watchdog 回调在独立线程触发；与主线程 flush_pending 共享状态需加锁
+        self._lock = threading.Lock()
 
     def on_created(self, event):
         if not event.is_directory:
@@ -991,9 +1115,15 @@ class DesktopHandler(FileSystemEventHandler):
     def on_modified(self, event):
         if not event.is_directory:
             p = str(event.src_path)
-            if p in self._writing:
-                wait = self.config["wait_seconds"]
-                self._writing[p] = time.time() + wait
+            wait = self.config["wait_seconds"]
+            new_ready = time.time() + wait
+            with self._lock:
+                if p in self._writing:
+                    self._writing[p] = new_ready
+                    bump = True
+                else:
+                    bump = False
+            if bump:
                 log.info(f"写入中 | path={p} | 防抖重置 wait={wait}s")
 
     def _schedule(self, path: Path):
@@ -1001,10 +1131,11 @@ class DesktopHandler(FileSystemEventHandler):
             log.info(f"已忽略 | file={path.name} | path={path} | reason={reason}")
             return
         p = str(path)
-        self._archiving.pop(p, None)
         wait = self.config["wait_seconds"]
         write_ready = time.time() + wait
-        self._writing[p] = write_ready
+        with self._lock:
+            self._archiving.pop(p, None)
+            self._writing[p] = write_ready
         log.info(
             f"已入队 | file={path.name} | path={path} | size={_file_size(path)} | "
             f"写入等待={wait}s | 写入完成={_fmt_time(write_ready)}"
@@ -1022,32 +1153,42 @@ class DesktopHandler(FileSystemEventHandler):
             self._process_file(p_str, path)
             return
         process_at = time.time() + self._archive_secs
-        self._archiving[p_str] = process_at
+        with self._lock:
+            self._archiving[p_str] = process_at
         log.info(
             f"进入归档期 | file={path.name} | 保留桌面 | "
             f"时长={_archive_period_label(self.config)} | 归档截止={_fmt_time(process_at)}"
         )
 
     def _process_file(self, p_str: str, path: Path):
+        # process_file 涉及网络/磁盘 IO，不持锁执行
         process_file(path, self.config, trigger="auto")
-        self._writing.pop(p_str, None)
-        self._archiving.pop(p_str, None)
+        with self._lock:
+            self._writing.pop(p_str, None)
+            self._archiving.pop(p_str, None)
 
     def flush_pending(self):
         now = time.time()
 
-        write_ready = [p for p, t in self._writing.items() if now >= t]
+        # 在锁内取快照并删除，IO 操作在锁外执行
+        with self._lock:
+            write_ready = [p for p, t in self._writing.items() if now >= t]
+            for p_str in write_ready:
+                del self._writing[p_str]
+
         for p_str in write_ready:
-            del self._writing[p_str]
             path = Path(p_str)
             if not path.exists() or not path.is_file():
                 log.warning(f"写入完成跳过 | path={p_str} | reason=文件不存在或非普通文件")
                 continue
             self._enter_archive(p_str, path)
 
-        archive_ready = [p for p, t in self._archiving.items() if now >= t]
+        with self._lock:
+            archive_ready = [p for p, t in self._archiving.items() if now >= t]
+            for p_str in archive_ready:
+                del self._archiving[p_str]
+
         for p_str in archive_ready:
-            del self._archiving[p_str]
             self._process_file(p_str, Path(p_str))
 
 
@@ -1067,16 +1208,27 @@ def load_config() -> dict:
     with open(CONFIG_PATH, encoding="utf-8") as f:
         user_cfg = json.load(f)
     user_cfg = {k: v for k, v in user_cfg.items() if not str(k).startswith("__")}
-    return {**DEFAULT_CONFIG, **user_cfg}
+    cfg = {**DEFAULT_CONFIG, **user_cfg}
+    if not cfg.get("target"):
+        log.error(
+            f"配置缺少 target | 请编辑 {CONFIG_PATH} 设置归档根目录（绝对路径）"
+        )
+    return cfg
 
 
 def run_daemon():
+    _enable_rotating_log()
     config = load_config()
 
     model = config.get("model", "")
     needs_key = not any(model.startswith(p) for p in ("ollama/", "ollama_chat/"))
     if needs_key and not config.get("api_key"):
         print("请先在 config.json 中填入 api_key")
+        sys.exit(1)
+    err = _validate_target(config)
+    if err:
+        print(err)
+        log.error(err)
         sys.exit(1)
 
     litellm.suppress_debug_info = True
@@ -1127,9 +1279,18 @@ def run_daemon():
 
     handler = DesktopHandler(config)
     observer = Observer()
-    observer.schedule(handler, config["desktop"], recursive=True)
+    watch_roots = resolve_desktop_scan_roots(config)
+    if not watch_roots:
+        # 至少把 config.desktop 作为兜底（即便不存在也保持原行为，方便日志看错误）
+        watch_roots = [Path(config["desktop"])]
+    for root in watch_roots:
+        try:
+            observer.schedule(handler, str(root), recursive=True)
+            log.info(f"已监听 | {root}")
+        except OSError as e:
+            log.error(f"监听失败 | {root} | {e}")
     observer.start()
-    log.info("监听已启动 | 递归监控子文件夹 | 等待桌面新文件...")
+    log.info(f"监听已启动 | 共 {len(watch_roots)} 个根目录 | 等待桌面新文件...")
 
     try:
         while True:
@@ -1148,6 +1309,12 @@ def run_archive_now(file_path: str, *, show_ui: bool = True) -> int:
     if not _validate_api_config(config):
         if show_ui:
             _notify_messagebox("DesktopOrganizer", "未配置 api_key，无法归档")
+        return 1
+    err = _validate_target(config)
+    if err:
+        log.error(f"立即归档失败 | {err}")
+        if show_ui:
+            _notify_messagebox("DesktopOrganizer", err)
         return 1
 
     litellm.suppress_debug_info = True
@@ -1189,6 +1356,54 @@ def run_archive_now(file_path: str, *, show_ui: bool = True) -> int:
     return 0 if ok else 2
 
 
+def run_archive_many(file_paths: list[str], *, show_ui: bool = True) -> int:
+    """SendTo 多选文件场景：依序归档所有给定文件，共用一个进度窗。"""
+    config = load_config()
+    if not _validate_api_config(config):
+        if show_ui:
+            _notify_messagebox("DesktopOrganizer", "未配置 api_key，无法归档")
+        return 1
+    err = _validate_target(config)
+    if err:
+        log.error(f"批量立即归档失败 | {err}")
+        if show_ui:
+            _notify_messagebox("DesktopOrganizer", err)
+        return 1
+
+    litellm.suppress_debug_info = True
+    paths = [Path(p).resolve() for p in file_paths]
+    log.info(f"批量立即归档 | count={len(paths)}")
+
+    ui = ArchiveProgressUI(title="DesktopOrganizer - 立即归档") if show_ui else None
+    if ui and ui.enabled:
+        ui.set_progress(0, len(paths), f"开始归档 {len(paths)} 个文件", "")
+
+    archived = 0
+    for i, path in enumerate(paths, 1):
+        if not path.exists() or not path.is_file():
+            log.warning(f"跳过 | path={path} | reason=不存在或非普通文件")
+            if ui and ui.enabled:
+                ui.set_progress(i, len(paths), f"跳过 ({i}/{len(paths)})", path.name)
+            continue
+        if ui and ui.enabled:
+            ui.set_progress(i - 1, len(paths), f"正在归档 ({i}/{len(paths)})", path.name)
+        if process_file(path, config, trigger="sendto"):
+            archived += 1
+        if ui and ui.enabled:
+            ui.set_progress(i, len(paths), f"已完成 ({i}/{len(paths)})", path.name)
+
+    if ui and ui.enabled:
+        ui.show_done(
+            f"归档完成 {archived}/{len(paths)}",
+            f"未移动 {len(paths) - archived} 个",
+            auto_close_ms=10000,
+        )
+        ui.wait_until_closed()
+    elif show_ui:
+        _notify_messagebox("DesktopOrganizer", f"归档完成 {archived}/{len(paths)}")
+    return 0 if archived > 0 else 2
+
+
 def _validate_api_config(config: dict) -> bool:
     model = config.get("model", "")
     needs_key = not any(model.startswith(p) for p in ("ollama/", "ollama_chat/"))
@@ -1196,6 +1411,76 @@ def _validate_api_config(config: dict) -> bool:
         log.error("未配置 api_key，无法归档")
         return False
     return True
+
+
+def _validate_target(config: dict) -> str | None:
+    """返回 None 表示 target 有效；否则返回面向用户的错误说明。"""
+    raw = config.get("target") or ""
+    if not raw or not str(raw).strip():
+        return "归档目录未配置：请在 config.json 中填入 target 绝对路径"
+    p = Path(raw)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return f"归档目录不可创建：{p}\n{e}"
+    if not p.is_dir():
+        return f"归档目录无效：{p}"
+    return None
+
+
+# ── 单实例锁（防止并发 --archive-all） ───────────────────
+
+ARCHIVE_ALL_LOCK_PATH = TOOL_DIR / ".archive_all.lock"
+
+
+class _ArchiveAllLock:
+    def __init__(self, path: Path = ARCHIVE_ALL_LOCK_PATH):
+        self.path = path
+        self.fh = None
+
+    def __enter__(self):
+        try:
+            # 'x' 模式：文件已存在则抛 FileExistsError，自带原子性
+            self.fh = open(self.path, "x", encoding="utf-8")
+            self.fh.write(f"pid={os.getpid()}\nstart={datetime.now().isoformat()}\n")
+            self.fh.flush()
+            return self
+        except FileExistsError:
+            # 尝试读取已存在 lock 的 pid，判断是否陈旧
+            stale = self._is_stale()
+            if stale:
+                log.warning(f"清理陈旧锁文件 | {self.path}")
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
+                # 再试一次
+                try:
+                    self.fh = open(self.path, "x", encoding="utf-8")
+                    self.fh.write(f"pid={os.getpid()}\nstart={datetime.now().isoformat()}\n")
+                    return self
+                except FileExistsError:
+                    raise RuntimeError("另一个批量整理仍在运行")
+            raise RuntimeError("另一个批量整理仍在运行")
+
+    def __exit__(self, *_):
+        if self.fh:
+            try:
+                self.fh.close()
+            except Exception:
+                pass
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+    def _is_stale(self) -> bool:
+        """如果锁文件超过 30 分钟未更新，视为遗留。"""
+        try:
+            mtime = self.path.stat().st_mtime
+            return (time.time() - mtime) > 1800
+        except OSError:
+            return True
 
 
 def _display_path_for_scan(path: Path, scan_roots: list[Path]) -> str:
@@ -1215,7 +1500,28 @@ def run_archive_all(*, show_ui: bool = True) -> int:
         if show_ui:
             _notify_messagebox("DesktopOrganizer", "未配置 api_key，无法整理")
         return 1
+    err = _validate_target(config)
+    if err:
+        log.error(f"批量整理失败 | {err}")
+        if show_ui:
+            _notify_messagebox("DesktopOrganizer", err)
+        return 1
 
+    # 单实例锁：避免双击菜单导致并发 shutil.move 抢同一文件
+    try:
+        lock_ctx = _ArchiveAllLock().__enter__()
+    except RuntimeError as e:
+        log.warning(f"批量整理跳过 | {e}")
+        if show_ui:
+            _notify_messagebox("DesktopOrganizer", f"{e}\n请等待当前任务完成。")
+        return 3
+    try:
+        return _run_archive_all_locked(config, show_ui=show_ui)
+    finally:
+        lock_ctx.__exit__(None, None, None)
+
+
+def _run_archive_all_locked(config: dict, *, show_ui: bool) -> int:
     litellm.suppress_debug_info = True
     scan_roots = resolve_desktop_scan_roots(config)
     if not scan_roots:
@@ -1274,7 +1580,8 @@ def run_archive_all(*, show_ui: bool = True) -> int:
                 rel,
             )
         if i < len(candidates):
-            time.sleep(1)
+            # AI 调用本身已是限流主体；0.2s 仅为 UI 刷新留余地
+            time.sleep(0.2)
 
     skipped = len(candidates) - archived
     log.info("=" * 60)
@@ -1292,7 +1599,10 @@ def run_archive_all(*, show_ui: bool = True) -> int:
     elif show_ui:
         _notify_messagebox("DesktopOrganizer", f"{summary}\n{detail}")
 
-    return 0 if archived > 0 or skipped == len(candidates) else 2
+    # 0 = 至少有一个被归档; 2 = 有候选但全部未归档（疑似 API 失败/全黑名单等）
+    if archived > 0:
+        return 0
+    return 2
 
 
 def main():
@@ -1301,7 +1611,8 @@ def main():
     parser.add_argument(
         "--archive",
         metavar="FILE",
-        help="立即归档指定文件（跳过归档期）",
+        nargs="+",
+        help="立即归档指定文件（跳过归档期）；支持一次传多个文件",
     )
     parser.add_argument(
         "--archive-all",
@@ -1319,9 +1630,30 @@ def main():
     if args.archive_all:
         sys.exit(run_archive_all(show_ui=show_ui))
     if args.archive:
-        sys.exit(run_archive_now(args.archive, show_ui=show_ui))
+        if len(args.archive) == 1:
+            sys.exit(run_archive_now(args.archive[0], show_ui=show_ui))
+        sys.exit(run_archive_many(args.archive, show_ui=show_ui))
     run_daemon()
 
 
+def _main_with_dialog_on_error():
+    """pythonw 下无 stderr；任何启动期异常必须弹窗，否则用户右键无响应。"""
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        log.exception("致命错误")
+        try:
+            import traceback
+            tb = traceback.format_exc()
+            _notify_messagebox(
+                "DesktopOrganizer 出错",
+                f"启动失败，请查看 organizer.log\n\n{tb.splitlines()[-1] if tb else ''}",
+            )
+        finally:
+            sys.exit(1)
+
+
 if __name__ == "__main__":
-    main()
+    _main_with_dialog_on_error()

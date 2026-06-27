@@ -1,0 +1,82 @@
+name: Bug report
+description: Something doesn't work as documented
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! A focused report saves a round-trip — please fill in what you can.
+        For security issues, please do **not** file a public bug report; see [SECURITY.md](../SECURITY.md).
+
+  - type: input
+    id: version
+    attributes:
+      label: DesktopOrganizer version
+      description: "`python organizer.py --version`"
+      placeholder: "1.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Windows version
+      options:
+        - Windows 11
+        - Windows 10
+        - Other (specify in environment)
+    validations:
+      required: true
+
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      description: "`python --version`"
+      placeholder: "3.13.1"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model and provider
+      description: "Value of `model` in config.json"
+      placeholder: "dashscope/qwen3.6-flash"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: One paragraph: what you did, what you expected, what you got.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Drop `foo.pdf` on desktop
+        2. Wait 5 seconds
+        3. Observe …
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: |
+        Paste the relevant section of `organizer.log` (last ~50 lines around the issue).
+        **Redact your API key** if it appears. The tool already masks it, but double-check.
+      render: text
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Anything else?
+      description: |
+        Antivirus / OneDrive / 360 Total Security in use? Non-ASCII install path? Custom shell?
